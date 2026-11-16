@@ -118,8 +118,10 @@ Validation and test keep the official masks, which contain annotation errors (mo
 absolute scores are affected by that noise; the comparison between models is fair because all three
 are measured against the same references.
 
-The dataset ready to use, with the revised masks in place and the exclusions applied, is published on
-Zenodo (DOI: *pending*). To rebuild it from the original sources instead, unpack them under `data/`:
+The dataset used in the experiments is published on Zenodo at its original resolution, with the revised
+masks in place and the 96 exclusions applied (DOI: *pending*); `docs/data_provenance.md`, section 8,
+describes it. The notebooks do not read that copy directly: they build their cache from the original
+sources, unpacked under `data/` like this:
 
 ```
 data/

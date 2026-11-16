@@ -11,7 +11,8 @@ Each statement carries one of these levels of certainty:
 - **[unknown]**: no information available.
 
 First written on 6 November 2026, against commit `0d0619b`. Translated to English and updated for the
-frozen repository (tag `v1.0-paper`).
+frozen repository (tag `v1.0-paper`). Updated on 9 November 2026 with the full-resolution check of
+section 5.5, and on 16 November 2026 with the dataset published on Zenodo (section 8).
 
 ---
 
@@ -40,7 +41,8 @@ frozen repository (tag `v1.0-paper`).
 
 ### 2.1 FloodNet and its challenge (Track 1)
 
-- Aerial drone images taken after Hurricane Harvey, 4000×3000 px JPEGs. **[verified]**
+- Aerial drone images taken after Hurricane Harvey, JPEGs of 4000×3000 px (1,991 images) or
+  4592×3072 px (352). **[verified]** in FloodNet-Supervised v1.0
 - 10 segmentation classes, with this index → name map **[verified]**:
 
   | Index | Class |
@@ -154,10 +156,9 @@ From commit `bf55fb6` of 13 October 2026. This is the version the paper describe
 - Main source: **FloodNet-Supervised v1.0**, images and masks.
 - The **Kaggle masks replace the official one** for the 398 images that have one. The **images** are
   always the official ones: those in `data_finally/*/image` are not used.
-- Matching is done by file name only (`<id>.png` in Kaggle ↔ `<id>.jpg` and `<id>_lab.png` in the
-  official release). That the Kaggle photos are identical to the official ones **has not been checked
-  pixel by pixel**. The Kaggle masks fit the official photo visually on buildings, roads and trees.
-  **[inferred]**
+- Matching is done by file name (`<id>.png` mask in Kaggle ↔ `<id>.jpg` and `<id>_lab.png` in the
+  official release). The 398 Kaggle photos are identical, pixel by pixel, to the official ones
+  (section 5.5). **[verified]**
 
 ---
 
@@ -169,16 +170,19 @@ They are in section 1 of `floodnet-segmentation.ipynb`, function `construir_cach
 cell. **[verified]**
 
 1. If a Kaggle mask exists for the image, it is used. Otherwise, the official one.
-2. **Official** masks with a single class over the whole image (failed annotations) are excluded. A
-   Kaggle mask with a single class is **not** excluded: there is only one, `6595`, all *Grass* (the
-   official one had 2.25 % of *Tree*).
+2. **Official** masks with a single class over the whole image (failed annotations) are excluded.
+   Kaggle masks are **not** excluded, whatever they contain. `index.csv` gives a single class to only
+   one of them, `6595`, all *Grass* (the official one had 2.25 % of *Tree*). But 24 more contain only
+   *Grass* apart from their bottom row and right column, an edge artefact described in section 5.5.
+   At 512×512, where that edge disappears, **25 revised training masks are entirely *Grass***.
 3. The remaining official masks are used as they are.
 4. The official split is kept: no image changes partition.
 5. Images and masks are reduced once to 512×512, the image with `INTER_AREA` and the mask with
    `INTER_NEAREST`, and stored in `data/cache512_full/`. `index.csv` records the partition, the source of
    the mask (`oficial` for official or `reparada` for revised) and the classes present at full
    resolution. If a mask does not have the size of its image, it is first resized to the image with
-   `INTER_NEAREST`. Whether this happened with any Kaggle mask is **[unknown]**.
+   `INTER_NEAREST`. It did not happen with any Kaggle mask: all of them have the size of their image.
+   **[verified]** (section 5.5)
 
 ### 4.2 Official single-class masks
 
@@ -193,7 +197,9 @@ cell. **[verified]**
 
 The 26 replaced masks are `10165` and `10166` (all *Water*) and 24 all *Grass*: 7909, 7918, 7920, 7925,
 7931, 7967, 7973, 8015, 8033, 8060, 8061, 8106, 8119, 8130, 8141, 8407, 8408, 8412, 8415, 8422, 8424,
-8658, 8794 and 8800. Their Kaggle versions all have more than one class.
+8658, 8794 and 8800. Only 7 of their Kaggle versions change the mask: `10165`, `10166`, `7931`, `8407`,
+`8408`, `8412` and `8424`. The other 19 are the official all-*Grass* mask with only the edge artefact of
+section 5.5 added, so in practice they are single-class masks that were kept. **[verified]**
 
 ### 4.3 Final composition
 
@@ -230,7 +236,7 @@ comparing each Kaggle mask with its official counterpart.
    disk, at full resolution subsampled one row and column in four: **138** of the 398 differ in more than
    5 % of their pixels and **88** in more than 10 %. The dominant changes are *Water → Grass* and
    *Tree → Grass*. **[verified** in the notebook text; the cell is saved with `AUDITAR = False`**]**
-2. **Review of 6 November 2026** (folder `revision_mascaras/`). `data_finally` is no longer on disk, but
+2. **Review of 6 November 2026** (folder `revision_mascaras/`). `data_finally` was not on disk at the time, but
    `data/cache512_full/mask/` keeps its masks at 512 px. Each one was compared with the official mask
    reduced to 512 px with `INTER_NEAREST`. **[verified]**
 
@@ -277,11 +283,23 @@ In `revision_mascaras/` (see its README):
   smallest. Each row shows the photo, the official mask, the Kaggle mask and the changed pixels in red.
 - `scripts/comparar.py` and `scripts/laminas.py`, which regenerate everything from the project root.
 
-### 5.5 What a solid verification would need
+### 5.5 Full-resolution check (9 November 2026)
 
-Downloading the Kaggle dataset again and doing two things: (a) comparing its photos with the official
-ones to confirm that the same name means the same image, and (b) repeating the comparison at full
-resolution.
+The Kaggle dataset (version 3) was downloaded again into `data/data_finally/` and checked with the
+script that exports the Zenodo dataset (`data/zenodo/build/export_zenodo_fullres.py check`, kept outside
+the repository). **[verified]**
+
+- The 398 Kaggle photos are identical, pixel by pixel, to the official ones.
+- Every Kaggle mask is single-channel, has the size of its image and uses values 0 to 9. Passed through
+  the steps of `construir_cache()`, all 398 reproduce `data/cache512_full/mask/` exactly.
+- In 359 of them the last row and the last column differ from the official mask, often as a line of
+  *Background*. It is an artefact of how the masks were made. It does not reach training, because
+  `INTER_NEAREST` never samples that edge when reducing to 512 px. The Zenodo dataset replaces that row
+  and column with the adjacent ones.
+- At full resolution, after that fix, the comparison with the official masks gives 19 identical, 277
+  with more than 1 % of pixels changed, 139 with more than 5 %, 88 with more than 10 %, 52 with more
+  than 20 % and 10 with more than 50 %. It agrees with the 512 px measurement of section 5.2, which is
+  the one the paper uses.
 
 ---
 
@@ -337,6 +355,9 @@ The per-class and per-image breakdown and the parameters are in `floodnet_result
 - That the Kaggle masks are "corrected by hand", "by experts" or "verified". They must be described as
   **"revised masks published by a third party, method not documented"**.
 - That all 398 were corrected: 19 are identical to the official one.
+- That only one revised mask with a single class is kept: at 512×512 there are 25, all *Grass*
+  (section 4.1, rule 2).
+- That every image is 4000×3000: 352 of the 2,343 are 4592×3072.
 - That the Kaggle masks are a clean reference: there is at least one apparent error (`6600`) and several
   debatable decisions.
 - Direct comparisons with the figures of stage 1 (reduced dataset) or with the Kaggle starting notebook.
@@ -345,3 +366,33 @@ The per-class and per-image breakdown and the parameters are in `floodnet_result
 **Errata (fixed).** Earlier versions of `README.md` and of the three notebooks described the Kaggle masks
 as "corrected by hand". That wording was an assumption without a source; it has been replaced in the
 README, in the markdown cells and in the code comments, without re-running any notebook.
+
+---
+
+## 8. Dataset published on Zenodo
+
+**[verified]** DOI: *pending*.
+
+The dataset of stage 2 is published at its original resolution, so that other work can start from the
+same data and apply its own processing. The reduction to 512×512 is part of this project's method and
+is described in the paper, not applied to the published files.
+
+- **Content.** The 2,247 images used (1,387 / 434 / 426), in the official partitions. Images and the
+  1,849 official masks are the official files, copied byte for byte. The 398 revised masks are the Kaggle
+  ones with the edge artefact of section 5.5 fixed: their last row and column are replaced by the
+  adjacent ones. The 96 excluded images are left out and listed in `excluded.csv`.
+- **Files.** `train.zip`, `val.zip` and `test.zip` (`<split>/images/<id>.jpg` and
+  `<split>/masks/<id>_lab.png`), plus `metadata.csv` (size, mask source, classes and, for revised masks,
+  the changes with respect to the official one), `excluded.csv`, `class_mapping.csv`, the lists of each
+  partition, `README.md` and `LICENSE.md` (CDLA-Permissive-1.0, with attribution to FloodNet and to the
+  Kaggle dataset).
+- **Correspondence with the experiments.** Reducing each published mask to 512 px with `INTER_NEAREST`
+  gives exactly the mask in `data/cache512_full/mask/` that the models were trained and evaluated on.
+  The export script checks this for every revised mask; the official masks are the same files the cache
+  was built from.
+- **How it was built.** With `data/zenodo/build/export_zenodo_fullres.py`, kept outside the repository
+  because `data/` is not versioned. It reads the official release and the Kaggle dataset from `data/`.
+- **It is not a drop-in replacement for `data/` in the notebooks.** The notebooks build their cache from
+  the layout of section 3 (official release plus `data_finally/`) and tell revised masks apart by
+  whether they come from `data_finally/`. To re-run them, use the original sources as the README
+  explains.

@@ -9,6 +9,7 @@ dependencies = [
     "torch>=2.6",
     "torchvision>=0.21",
     "timm>=1.0.9",
+    "torchinfo",
     # --- datos e imagen ---
     "albumentations>=1.4.24",
     "opencv-python>=4.10",
@@ -16,7 +17,6 @@ dependencies = [
     "numpy>=2.0",
     "pandas>=2.2",
     "scikit-learn>=1.5",
-    "openpyxl>=3.1",            # leer y escribir el libro de resultados (floodnet_resultados.xlsx)
     # --- visualizacion ---
     "matplotlib>=3.9",
     "seaborn>=0.13",

@@ -1,0 +1,515 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage{caption}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage{hyperref}
+
+\hypersetup{colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black}
+\captionsetup{font=small,labelfont=bf}
+\setlength{\parskip}{0.4em}
+
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\by}{\ensuremath{\times}}
+
+\lstset{
+  basicstyle=\ttfamily\footnotesize,
+  breaklines=true,
+  columns=fullflexible,
+  keepspaces=true,
+  frame=single,
+  rulecolor=\color{gray!50},
+  commentstyle=\color{gray!70!black},
+  keywordstyle=\color{blue!50!black},
+  language=Python,
+  showstringspaces=false
+}
+
+\title{Training the FloodNet ViT-UNet at 768\by1024 and 1152\by1536:\\
+changes to the original implementation and why they were needed}
+\author{Javier Miñambres Calvo}
+\date{23 November 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+The hybrid ViT-UNet used in the FloodNet project was written for square 512\by512 inputs. To measure how training resolution affects segmentation, we trained it at two 4:3 sizes, 768\by1024 and 1152\by1536, which keep the aspect ratio of the 4000\by3000 drone photographs. We tried to modify the model as little as possible so that resolution would be the variable under study. Some changes could not be avoided. The original code resized every output to a hard-coded 512\by512, its positional embedding had room for only 256 tokens, its 90\textdegree{} rotations swap height and width, and a batch of four large images does not fit in the 8\,GB of the training GPU. This report documents every difference between the original notebook and the four experiment notebooks that affects the model, the data it sees or how it is optimised. For each change it gives the reason, states whether it alters the computation at the sizes used, and cites the method it relies on. The last sections list the differences that remain between the new runs and the 512\by512 baseline, since several of them are confounded with resolution.
+\end{abstract}
+
+\section{Scope and notebooks compared}\label{sec:scope}
+
+The baseline is the notebook \code{floodnet-segmentation.ipynb}, which trains the model at 512\by512 with patch size $p=4$. The experiments are four notebooks that cross two 4:3 resolutions with two ways of matching the decoder to the encoder skip connections (Table~\ref{tab:experiments}). They were derived from an intermediate reference notebook, \code{floodnet-segmentation-without-deformation.ipynb}, which holds the generalised model.
+
+A text comparison of all code cells shows that the four experiment notebooks are identical except for four assignments in the configuration cell: \code{IMG\_H}, \code{IMG\_W}, \code{PATCH\_SIZE} and \code{ALIGN\_SKIPS}. Every other difference reported here is therefore common to the four experiments, and the comparison against the baseline only had to be done once.
+
+\begin{table}[ht]
+\centering
+\caption{The four experiment notebooks. \emph{Tokens} is the size of the Transformer grid; \emph{divisor} is the total downsampling from image to token grid, $d = 32p$.}
+\label{tab:experiments}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Notebook & Input ($H\by W$) & $p$ & \code{ALIGN\_SKIPS} & Tokens & Divisor & Batch per step \\
+\midrule
+\code{768x1024-patch\_size2-align\_skips-false} & 768\by1024 & 2 & False & 12\by16 = 192 & 64 & 2 \\
+\code{768x1024-patch\_size4-align\_skips-true} & 768\by1024 & 4 & True & 6\by8 = 48 & 128 & 2 \\
+\code{1152x1536-patch\_size2-align\_skips-false} & 1152\by1536 & 2 & False & 18\by24 = 432 & 64 & 1 \\
+\code{1152x1536-patch\_size4-align\_skips-true} & 1152\by1536 & 4 & True & 9\by12 = 108 & 128 & 1 \\
+\midrule
+Baseline, \code{floodnet-segmentation} & 512\by512 & 4 & (False) & 4\by4 = 16 & 128 & 4 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+Changes that only touch logging and file handling are left out. These are the per-experiment checkpoint names, the per-epoch and test CSV files, the removal of a cell that wrote a class-distribution sheet into the shared results workbook, the removal of an optional CPU model summary, and a plotting function that now gathers samples from several batches. None of them changes the network, the training data or the optimisation.
+
+Table~\ref{tab:summary} lists the changes that remain, grouped as they are discussed in Sections~\ref{sec:forced} to~\ref{sec:training}.
+
+\begin{table}[ht]
+\centering
+\caption{Changes between the baseline notebook and the experiment notebooks. \emph{Needed for} gives the reason; the last column states whether the change alters what is computed at the four experiment sizes.}
+\label{tab:summary}
+\small
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{4.6cm}c>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+\toprule
+Change & Sec. & Needed for & Effect at the experiment sizes \\
+\midrule
+Outputs resized to the input size, not to 512\by512 & \ref{sec:outputs} & Any size other than 512\by512 & Outputs match the mask size \\
+2D positional embedding sized to the training grid & \ref{sec:posembed} & 1152\by1536 with $p=2$ (432 tokens); moving weights between sizes & Same function class; parameter count changes \\
+Padding to a multiple of $d$ & \ref{sec:padding} & Sizes that are not multiples of $d$ & None: all four sizes are multiples \\
+Backbone channels and strides read from \code{feature\_info} & \ref{sec:featureinfo} & Other backbones & None for ConvNeXt-Tiny \\
+\code{PATCH\_SIZE} as a parameter & \ref{sec:factors} & Experimental factor & Token grid, \code{patch\_embed} shape \\
+\code{ALIGN\_SKIPS} & \ref{sec:factors} & Experimental factor & Decoder resolution path \\
+Working size $(H,W)$ and one cache per size & \ref{sec:cache} & Any size other than 512\by512 & Images and masks at 4:3, undistorted \\
+\code{Resize(512, 512)} replaced in dataset and augmentation & \ref{sec:resize} & Any size other than 512\by512 & Images reach the model at $(H,W)$ \\
+\code{RandomRotate90} only for square sizes & \ref{sec:rot90} & Non-square sizes & 4 of the 8 square symmetries remain \\
+\code{ElasticTransform} parameters scaled with the size & \ref{sec:elastic} & Same relative deformation as at 512 & Deformation scales with the image \\
+Batch per step of 2 or 1 & \ref{sec:memory} & 8\,GB of GPU memory & Smaller forward passes \\
+Gradient accumulation to an effective batch of 4 & \ref{sec:accum} & Same optimisation as the baseline & Equivalent except for BatchNorm and some loss terms \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Baseline model and training procedure}\label{sec:baseline}
+
+The data are FloodNet-Supervised v1.0~\cite{rahnemoonfar2021floodnet}: 2,343 aerial images with pixel masks of 10 classes, in the official train, validation and test split (1,445 / 450 / 448). Images whose official mask contains a single class are excluded, which leaves 1,387 / 434 / 426. Most photographs are 4000\by3000 pixels (4:3); a few are 4592\by3072 (close to 3:2). The notebooks downscale them once into a cache, the image with area interpolation and the mask with nearest-neighbour interpolation so that no intermediate class index is created.
+
+The model is a U-Net~\cite{ronneberger2015unet} with a convolutional encoder and a Transformer bottleneck, in the style of TransUNet~\cite{chen2021transunet}. It is built from the following parts.
+\begin{enumerate}
+\item A ConvNeXt-Tiny backbone~\cite{liu2022convnext} from timm~\cite{wightman2019timm} (\code{convnext\_tiny.in12k\_ft\_in1k} weights, \code{features\_only=True}). It returns four maps $x_1,\dots,x_4$ with strides 4, 8, 16 and 32 and 96, 192, 384 and 768 channels. It is fully convolutional and uses LayerNorm, so it accepts any height and width and does not depend on the batch size.
+\item A patch embedding, \code{Conv2d(768, 512, kernel=p, stride=p)}, applied to $x_4$. Each token summarises a $32p\by32p$ region of the input image.
+\item A learned positional embedding added to the tokens, followed by 12 pre-norm Transformer blocks~\cite{dosovitskiy2021vit} with width 512, 8 heads and MLP ratio 4.
+\item ASPP~\cite{chen2017deeplabv3} on the token map: a $1\by1$ branch, three $3\by3$ branches with dilation 6, 12 and 18, and a global-pooling branch, followed by a $1\by1$ convolution, BatchNorm and ReLU.
+\item Five decoder blocks with 256, 128, 64, 32 and 32 channels. Each upsamples its input bilinearly by 2, applies a $3\by3$ convolution with BatchNorm and ReLU, filters the skip connection with an attention gate~\cite{oktay2018attention}, concatenates both and applies two more $3\by3$ convolutions. Blocks 1 to 4 receive $x_4$, $x_3$, $x_2$ and $x_1$; block 5 has no skip.
+\item A $1\by1$ main head with 10 classes and two auxiliary heads on the outputs of blocks 2 and 3 (deep supervision).
+\end{enumerate}
+The baseline has 86,680,082 trainable parameters.
+
+The loss on the main output is $0.5$ Dice~\cite{milletari2016vnet} plus $0.5$ Lovász-Softmax~\cite{berman2018lovasz}. The auxiliary outputs add $0.1$ and $0.05$ times the sum of class-weighted cross-entropy and Dice. The model is trained in PyTorch~\cite{paszke2019pytorch} with AdamW~\cite{loshchilov2019adamw} (learning rate $3\cdot10^{-5}$, weight decay $10^{-4}$), cosine annealing with warm restarts~\cite{loshchilov2017sgdr} ($T_0=10$, $T_\text{mult}=2$) for 30 epochs, automatic mixed precision with a gradient scaler~\cite{micikevicius2018mixed} and gradient-norm clipping at $0.5$~\cite{pascanu2013clipping}. The batch has 4 images. Images that contain rare classes are oversampled and receive a stronger augmentation; with about 3,500 images per epoch this gives about 875 optimiser steps per epoch. Augmentation uses Albumentations~\cite{buslaev2020albumentations}. Validation and test predictions average the softmax output over the image and its three flips.
+
+\section{Changes required for the model to run at the new sizes}\label{sec:forced}
+
+Figure~\ref{fig:flow} shows the tensor sizes through the network for a generic input $H\by W$. The changes in this section remove the places where the code assumed 512\by512.
+
+\begin{figure}[ht]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[
+  box/.style={draw=gray!70, rounded corners=3pt, align=center, minimum width=4.6cm, minimum height=1.05cm, font=\small},
+  neck/.style={box, fill=gray!12, minimum width=3.6cm},
+  skip/.style={-{Stealth}, thick, blue!60!black},
+  flow/.style={-{Stealth}, gray!70!black}]
+\node[box] (in) at (0,0) {Input image\\ $H\times W\times 3$};
+\node[box] (x1) at (0,-1.7) {$x_1$, ConvNeXt stage 1\\ $H/4\times W/4\times 96$};
+\node[box] (x2) at (0,-3.2) {$x_2$, stage 2\\ $H/8\times W/8\times 192$};
+\node[box] (x3) at (0,-4.7) {$x_3$, stage 3\\ $H/16\times W/16\times 384$};
+\node[box] (x4) at (0,-6.2) {$x_4$, stage 4\\ $H/32\times W/32\times 768$};
+\node[neck] (pe) at (0,-8.1) {Patch embedding\\ kernel = stride = $p$};
+\node[neck] (tr) at (5.2,-8.1) {Transformer $\times 12$\\ $\frac{H}{32p}\times\frac{W}{32p}$ tokens};
+\node[neck] (as) at (10.4,-8.1) {ASPP\\ dilation 1, 6, 12, 18};
+\node[box] (d1) at (10.4,-6.2) {Block 1, 256 channels\\ aligned $H/32$ \;$\cdot$\; original $H/64$};
+\node[box] (d2) at (10.4,-4.7) {Block 2, 128 ch., aux.\ head\\ aligned $H/16$ \;$\cdot$\; original $H/32$};
+\node[box] (d3) at (10.4,-3.2) {Block 3, 64 ch., aux.\ head\\ aligned $H/8$ \;$\cdot$\; original $H/16$};
+\node[box] (d4) at (10.4,-1.7) {Block 4, 32 channels\\ aligned $H/4$ \;$\cdot$\; original $H/8$};
+\node[box] (d5) at (10.4,0) {Block 5 and main head\\ aligned $H/2$ \;$\cdot$\; original $H/4$};
+\draw[flow] (in) -- (x1); \draw[flow] (x1) -- (x2); \draw[flow] (x2) -- (x3); \draw[flow] (x3) -- (x4); \draw[flow] (x4) -- (pe);
+\draw[flow] (pe) -- (tr); \draw[flow] (tr) -- (as); \draw[flow] (as) -- (d1);
+\draw[flow] (d1) -- (d2); \draw[flow] (d2) -- (d3); \draw[flow] (d3) -- (d4); \draw[flow] (d4) -- (d5);
+\draw[skip] (x1) -- node[above,font=\small,text=black]{skip at $H/4$} (d4);
+\draw[skip] (x2) -- node[above,font=\small,text=black]{skip at $H/8$} (d3);
+\draw[skip] (x3) -- node[above,font=\small,text=black]{skip at $H/16$} (d2);
+\draw[skip] (x4) -- node[above,font=\small,text=black]{skip at $H/32$} (d1);
+\end{tikzpicture}}
+\caption{Tensor sizes for an input of $H\times W$ pixels. Decoder resolutions are given for the aligned decoder (any $p$ with \code{ALIGN\_SKIPS=True}, or $p=2$) and for the original configuration ($p=4$, \code{ALIGN\_SKIPS=False}), in which every skip is downsampled by 2 before use (Section~\ref{sec:factors}). All three outputs are finally resized to $H\times W$.}
+\label{fig:flow}
+\end{figure}
+
+\subsection{Output size}\label{sec:outputs}
+
+The original \code{ViT\_UNet.forward} interpolated the main and both auxiliary outputs to the literal size \code{(512, 512)}. At any other input size the loss then compares a 512\by512 prediction with a mask of a different size and fails. The new code interpolates the three outputs to the size of the input (after padding, Section~\ref{sec:padding}) and crops them back to $H\by W$. At 512\by512 the result is identical to the original.
+
+\subsection{Positional embedding}\label{sec:posembed}
+
+The original encoder allocated a flat embedding of 256 positions, \code{nn.Parameter(torch.randn(1, 256, 512))}, and added its first $N=h\cdot w$ rows to the $N$ tokens. This has two consequences.
+
+The first is a hard limit. With $p=2$, a 1152\by1536 input produces an $18\by24$ grid of 432 tokens, more than the 256 rows available, and the addition raises a shape error. One of the four experiments cannot run without changing the embedding.
+
+The second concerns geometry. Tokens are flattened row by row, so row $i$ of the embedding corresponds to grid cell $(\lfloor i/w \rfloor,\, i \bmod w)$, and the same row maps to a different cell when the grid width $w$ changes. On a $3\by4$ grid, for instance, row 4 is the first cell of the second grid row, while at 512\by512 (a $4\by4$ grid) it was the fifth cell of the first row. This only matters when weights trained at one size are used at another. If a model is trained from scratch and evaluated at a single size, as each of the four experiments is, every used row is a free vector tied to one cell, and the flat and the 2D parametrisations describe the same set of functions. The geometric fix does not change what the experiments can learn; we state this so that the change is not credited with any effect on the results.
+
+The new encoder stores the embedding as a grid of the training size,
+\begin{equation}
+E \in \mathbb{R}^{1\times G_h G_w \times 512}, \qquad (G_h, G_w) = \left(\left\lceil H_0/d \right\rceil, \left\lceil W_0/d \right\rceil\right),
+\end{equation}
+where $(H_0, W_0)$ is the training size and $d$ the divisor of Section~\ref{sec:padding}. When the actual grid $(h,w)$ differs from $(G_h,G_w)$, $E$ is reshaped into a 512-channel image, resampled with bicubic interpolation and flattened again. This is the 2D interpolation that \citet{dosovitskiy2021vit} use to fine-tune a ViT at a higher resolution (their Section~3.2), and the one timm applies. In the four experiments the model is trained, validated and tested at its own training size, so the interpolation never runs. The initialisation is unchanged: a standard normal with unit variance, as in the original.
+
+The grid size is stored in a persistent buffer, \code{pos\_grid}, which travels with the checkpoint. A loading hook resamples the stored embedding to the grid of the model being loaded. Checkpoints saved before the change have no \code{pos\_grid}; their first 16 rows are read as the $4\by4$ grid they were trained on at 512\by512. With these weights, the new code reproduces the outputs of the old one at 512\by512 exactly (maximum absolute difference 0.0).
+
+The parameter count now depends on the training grid (Table~\ref{tab:params}). In the baseline, 240 of the 256 rows (122,880 parameters) never received a gradient from the loss. AdamW's decoupled weight decay still shrank them, but they never reached the output.
+
+\begin{table}[ht]
+\centering
+\caption{Trainable parameters. Counts marked * were printed by the notebooks; the 1152\by1536, $p=4$ notebook had not been run, and its count follows from the shapes of \code{patch\_embed} and the positional embedding.}
+\label{tab:params}
+\small
+\begin{tabular}{@{}lcccr@{}}
+\toprule
+Configuration & Positional grid & Positional params & \code{patch\_embed} params & Total \\
+\midrule
+Baseline 512\by512, $p=4$ & flat, 256 rows & 131,072 & 6,291,968 & 86,680,082* \\
+768\by1024, $p=2$ & $12\by16$ & 98,304 & 1,573,376 & 81,928,722* \\
+768\by1024, $p=4$, aligned & $6\by8$ & 24,576 & 6,291,968 & 86,573,586* \\
+1152\by1536, $p=2$ & $18\by24$ & 221,184 & 1,573,376 & 82,051,602* \\
+1152\by1536, $p=4$, aligned & $9\by12$ & 55,296 & 6,291,968 & 86,604,306\phantom{*} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Padding to a multiple of the divisor}\label{sec:padding}
+
+The backbone divides the input by its last stride, $s_4=32$, and the patch embedding by $p$. The total divisor is $d=s_4\,p$: 128 for $p=4$ and 64 for $p=2$. When a side is not a multiple of $d$, both operations round down and silently drop the last rows or columns. The new \code{forward} pads the input at the bottom and right by
+\begin{equation}
+\Delta_H = (-H) \bmod d, \qquad \Delta_W = (-W) \bmod d,
+\end{equation}
+using reflection (or edge replication if the padding exceeds the side), runs the network and crops the outputs back to $H\by W$. The four experiment sizes are multiples of 128 ($768=6\cdot128$, $1024=8\cdot128$, $1152=9\cdot128$, $1536=12\cdot128$), so no padding is ever applied in these experiments. The step is a safeguard for other sizes.
+
+\subsection{Backbone metadata}\label{sec:featureinfo}
+
+The original code took the channel counts of the skip connections from a hand-written table with one entry per supported backbone. The new code reads channels and strides from the backbone's \code{feature\_info} and uses its first four levels. For ConvNeXt-Tiny the values are the ones in the old table (96, 192, 384 and 768 channels; strides 4, 8, 16 and 32), so nothing changes in the experiments. The stride read here sets the divisor $d$.
+
+A related edit in the decoder blocks interpolates the skip connection only when its size differs from that of the upsampled map. Bilinear interpolation to the same size is the identity when \code{align\_corners} is false, as it is here, so this edit does not change any output.
+
+\section{Patch size and decoder alignment}\label{sec:factors}
+
+\code{PATCH\_SIZE} and \code{ALIGN\_SKIPS} are not needed to make the model run. They are the two experimental factors crossed with resolution in Table~\ref{tab:experiments}, and they exist because a review of the tensor sizes uncovered a mismatch in the original decoder.
+
+\subsection{Resolution mismatch in the original decoder}
+
+With $p=4$ the bottleneck sits at $H/128$, two octaves below $x_4$ ($H/32$). Each decoder block upsamples by 2, so block $k$ works at half the resolution of its skip. The original decoder resolved the mismatch by downsampling each skip to the size of the block before the attention gate. The main head then worked at $H/4$ and its output was upsampled by 4. Table~\ref{tab:mismatch} gives the sizes at 512\by512.
+
+\begin{table}[ht]
+\centering
+\caption{Decoder sizes at 512\by512 input.}
+\label{tab:mismatch}
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+Configuration & Bottleneck & Block 1 & Block 2 & Block 3 & Block 4 & Block 5 & Final upsampl. \\
+\midrule
+Skip resolution & & 16 & 32 & 64 & 128 & & \\
+$p=4$, \code{False} (baseline) & 4 & 8 & 16 & 32 & 64 & 128 & \by4 \\
+$p=2$, \code{False} & 8 & 16 & 32 & 64 & 128 & 256 & \by2 \\
+any $p$, \code{True} & $16/p$ & 16 & 32 & 64 & 128 & 256 & \by2 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The finest skip, $x_1$, thus reached the decoder with a quarter of its pixels. Whether this explains part of the low IoU of small classes such as \emph{Vehicle} and \emph{Pool} has not been tested.
+
+\subsection{The two ways to align the decoder}
+
+The first way is $p=2$. The bottleneck moves to $H/64$, one octave below $x_4$, and every block meets its skip at the same resolution.
+
+The second is \code{ALIGN\_SKIPS=True}. Each of blocks 1 to 4 interpolates its input directly to the size of its skip, by whatever factor is needed ($p$ for block 1, 2 for the others), and then applies the same convolution, BatchNorm and ReLU as the original upsampling path. The skip is used unchanged. Block 5 has no skip and still upsamples by 2. The layers and parameter shapes are the same in both modes; only the internal resolutions change. With input height $H$, the height of the map produced by block $k$ is
+\begin{equation}
+r_k^{\text{False}} = \frac{H}{32p}\,2^{k}, \quad k=1,\dots,5; \qquad
+r_{1..4}^{\text{True}} = \frac{H}{32},\ \frac{H}{16},\ \frac{H}{8},\ \frac{H}{4}, \quad r_5^{\text{True}} = \frac{H}{2},
+\end{equation}
+and likewise for the width. With $p=2$ both definitions give the same sizes, and both modes compute the same function: with shared weights the outputs differ by at most 0.0 in absolute value (checked at 384\by512 and 500\by700). The two $p=2$ notebooks therefore set \code{ALIGN\_SKIPS=False}, and the choice has no effect.
+
+\subsection{What separates the two aligned variants}
+
+At a given resolution, both variants of Table~\ref{tab:experiments} run the decoder at the same sizes, from $H/32$ to $H/2$, with a final upsampling by 2. They differ in the token grid, which has four times more tokens with $p=2$; in the shape of \code{patch\_embed}, whose kernel is $p\by p$ and which holds 4.7 million fewer parameters with $p=2$; and in the size of the grid seen by ASPP.
+
+That last point matters for the dilated branches. A $3\by3$ kernel with dilation $r$ only has valid off-centre taps along a dimension of size $n$ if $r<n$. When $r$ reaches the size of the map in both dimensions, every off-centre tap falls on zero padding and the branch reduces to a $1\by1$ convolution, a degenerate case described by \citet{chen2017deeplabv3} (their Section~3.3). Table~\ref{tab:aspp} lists which branches degenerate on each grid. The dilation rates were left at 1, 6, 12 and 18 in all runs.
+
+\begin{table}[ht]
+\centering
+\caption{Bottleneck grid and ASPP branches that keep at least one valid off-centre tap.}
+\label{tab:aspp}
+\small
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Configuration & Grid ($h\by w$) & Branches with valid taps & Degenerate to $1\by1$ \\
+\midrule
+Baseline 512\by512, $p=4$ & $4\by4$ & none & 6, 12, 18 \\
+768\by1024, $p=4$ & $6\by8$ & 6 (horizontal only) & 12, 18 \\
+1152\by1536, $p=4$ & $9\by12$ & 6 & 12, 18 \\
+768\by1024, $p=2$ & $12\by16$ & 6; 12 (horizontal only) & 18 \\
+1152\by1536, $p=2$ & $18\by24$ & 6, 12; 18 (horizontal only) & none \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+None of the four experiments uses the original misaligned decoder. This was a deliberate choice, but it means the decoder of every new run differs from that of the baseline (Section~\ref{sec:confounds}).
+
+\section{Changes to the data pipeline}\label{sec:data}
+
+\subsection{Working size and cache}\label{sec:cache}
+
+The size is declared as a pair \code{IMG\_H, IMG\_W} in the (height, width) order used by PyTorch and Albumentations. OpenCV expects (width, height), so every call to \code{cv2.resize} passes \code{(IMG\_W, IMG\_H)} explicitly.
+
+A 4:3 size with no padding needs $H=3n$ and $W=4n$ with both sides multiples of $d$. Since $d$ is a power of two and 3 is odd, this holds exactly when $n$ is a multiple of $d$. For $p=4$ ($d=128$) the candidates are 384\by512, 768\by1024 and 1152\by1536; the experiments use the second and third. Both are also valid for $p=2$ ($d=64$).
+
+Each size has its own cache folder, \code{data/cache\{W\}x\{H\}\_full}, built with the same interpolation rules as before. The notebook stops if the cached images do not match the configured size. At 768\by1024 and 1152\by1536 the 4000\by3000 photographs are scaled by the same factor in both directions, so they are no longer distorted. The baseline compressed them horizontally by a factor of $0.75$ (25\,\%) and the 4592\by3072 images by $0.669$ (33\,\%). At any 4:3 size the latter are still compressed horizontally by $0.892$ (11\,\%).
+
+\subsection{Fixed resizing removed}\label{sec:resize}
+
+The dataset class resized every image to \code{(512, 512)} with OpenCV's default bilinear interpolation, and the three Albumentations pipelines contained \code{A.Resize(512, 512)}. All of these now use $(H, W)$. The dataset only resizes when the image is not already at the working size, and then uses area interpolation for the image and nearest neighbour for the mask, the same rules as the cache. Because the cache is already at the working size, that branch never runs in the experiments.
+
+\subsection{Ninety-degree rotations}\label{sec:rot90}
+
+Both augmentation pipelines combined \code{RandomRotate90} with horizontal and vertical flips. On a square image these generate the eight symmetries of the square, the dihedral group $D_4$. On an $H\by W$ image with $H\neq W$, a 90\textdegree{} rotation returns a $W\by H$ image. In the normal pipeline this mixes $768\by1024$ and $1024\by768$ samples in one batch, which the data loader cannot stack (we reproduced the failure with Albumentations 2.0.8 at 384\by512). In the strong pipeline the final resize would stretch the rotated image back to $H\by W$, changing its aspect ratio by $(4/3)^2\approx1.78$.
+
+The rotation is now included only when $H=W$. The two flips alone generate the identity, both reflections and the 180\textdegree{} rotation: the symmetry group of a non-square rectangle. The experiments lose the 90\textdegree{} and 270\textdegree{} rotations and the two diagonal reflections that the baseline used. The test-time augmentation was already restricted to flips and is unchanged. The free-angle rotations of \code{A.Affine} ($\pm30$\textdegree{} and $\pm45$\textdegree) remain.
+
+\subsection{Scaling of the elastic deformation}\label{sec:elastic}
+
+\code{ElasticTransform}, used in the strong pipeline, is the only augmentation whose parameters are in pixels. The others are defined relative to the image: \code{Affine} through a translation percentage, a scale factor and an angle; \code{GridDistortion} relative to the cells of a fixed grid; CLAHE on an $8\by8$ grid of tiles; and the flips and photometric transforms act on each pixel. Left unchanged, the elastic deformation would shrink relative to the image as the resolution grows.
+
+The transform follows \citet{simard2003elastic}. Each pixel receives a random displacement in each direction, drawn independently (uniformly from $[-1,1]$ in the original paper); the displacement field is smoothed with a Gaussian of standard deviation $\sigma$ pixels and multiplied by $\alpha$. The argument below only needs the per-pixel noise to be independent with a fixed variance. For white noise of variance $v$ filtered by a normalised 2D Gaussian, the output variance is approximately $v/(4\pi\sigma^2)$. The standard deviation of the smoothed field is therefore proportional to $1/\sigma$, the typical displacement to $\alpha/\sigma$, and the correlation length of the field to $\sigma$. Scaling the image by $s$ and asking the field to scale with it requires the correlation length to grow by $s$ and the displacement in pixels to grow by $s$:
+\begin{equation}
+\sigma' = s\,\sigma, \qquad \frac{\alpha'}{\sigma'} = s\,\frac{\alpha}{\sigma} \;\Longrightarrow\; \alpha' = s^2\,\alpha, \qquad s = \frac{H}{512}.
+\end{equation}
+With the baseline values $\alpha=120$ and $\sigma=6$, this gives $\alpha=270$, $\sigma=9$ at 768\by1024 and $\alpha=607.5$, $\sigma=13.5$ at 1152\by1536.
+
+We checked the rule empirically with Albumentations 2.0.8 by applying the transform to an image that encodes each pixel's coordinates, excluding a margin of one eighth of each side, over six samples per setting (Table~\ref{tab:elastic}). The scaled parameters keep the root-mean-square displacement at 0.30 to 0.31\,\% of the image height. Scaling both parameters by $s$, which we first considered, leaves the displacement in pixels almost unchanged and therefore shrinks it relative to the image.
+
+\begin{table}[ht]
+\centering
+\caption{Measured root-mean-square displacement of \code{ElasticTransform}.}
+\label{tab:elastic}
+\small
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+Input & $s$ & $\alpha$ & $\sigma$ & RMS displacement & Relative to height \\
+\midrule
+512\by512 (baseline) & 1 & 120 & 6 & 1.59 px & 0.31\,\% \\
+768\by1024 & 1.5 & 270 & 9 & 2.38 px & 0.31\,\% \\
+1152\by1536 & 2.25 & 607.5 & 13.5 & 3.49 px & 0.30\,\% \\
+768\by1024, $\alpha'=s\alpha$ (rejected) & 1.5 & 180 & 9 & 1.57 px & 0.20\,\% \\
+1152\by1536, $\alpha'=s\alpha$ (rejected) & 2.25 & 270 & 13.5 & 1.55 px & 0.13\,\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The factor $s$ is taken from the height because the baseline did not preserve the aspect ratio. One baseline pixel covered 5.9 original pixels vertically and 7.8 horizontally, so its elastic deformation, measured on the ground, was 33\,\% larger horizontally than vertically. The new runs reproduce the vertical one in both directions.
+
+\section{Changes to the training procedure}\label{sec:training}
+
+\subsection{Memory and batch per step}\label{sec:memory}
+
+The training GPU is an RTX 4060 Laptop with 8\,GB. The activations kept for the backward pass grow with the number of pixels per batch, and a batch of four images does not fit at the new sizes. We estimated activation memory by summing the bytes of every tensor that autograd saves for the backward pass (\code{torch.autograd.graph.saved\_tensors\_hooks}), with the full model and loss in fp32 and one image per batch (Table~\ref{tab:memory}). The figure excludes weights, gradients and AdamW state (about 1.4\,GB for 86.6 million parameters), the cuDNN workspace and the savings from mixed precision, so it is useful for comparing configurations, not as an absolute VRAM figure.
+
+\begin{table}[ht]
+\centering
+\caption{Activations saved for the backward pass, per image, fp32, CPU measurement.}
+\label{tab:memory}
+\small
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Configuration & Activations per image & Relative to baseline \\
+\midrule
+512\by512, $p=4$, \code{False} (baseline) & 1.10 GiB & 1.0 \\
+768\by1024, $p=4$, \code{True} & 3.00 GiB & 2.7 \\
+768\by1024, $p=2$, \code{False} & 3.08 GiB & 2.8 \\
+1152\by1536, $p=4$, \code{True} & 6.36 GiB & 5.8 \\
+1152\by1536, $p=2$, \code{False} & 6.62 GiB & 6.0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The batch per forward pass, \code{BATCH}, was set to 2 at 768\by1024 and 1 at 1152\by1536. The activations of one step are then 1.4 to 1.5 times those of the baseline step with four 512\by512 images, which does fit on the GPU. Validation and test use the same batch size. In evaluation mode the batch size only affects speed and memory, since BatchNorm uses its running statistics and no gradients are kept.
+
+\subsection{Gradient accumulation}\label{sec:accum}
+
+Reducing the batch on its own would also change the optimisation: two or four times more updates per epoch, noisier gradients, and a learning rate and clipping threshold tuned for four images. Rescaling the learning rate with the batch size~\cite{goyal2017largebatch} would add a second change on top of the first. Either way the runs would differ from the baseline in resolution and in optimisation, and an effect could not be assigned to either. The experiments instead keep an effective batch of four by accumulating gradients.
+
+Let $A = 4/b$ be the number of forward passes of $b$ images per optimiser step ($A=2$ at 768\by1024, $A=4$ at 1152\by1536). The loss of each pass, $L_j$, is divided by $A$ before the backward pass. PyTorch adds the gradients of successive backward calls, so the gradient used at each step is
+\begin{equation}
+g = \frac{1}{A}\sum_{j=1}^{A} \nabla_\theta L_j .
+\end{equation}
+If the loss is a mean of per-image terms, $L=\tfrac14\sum_{i=1}^{4}\ell_i$, then $g$ equals the gradient of a batch of four. The gradient scaler and clipping follow the pattern in the PyTorch documentation~\cite{pytorch2026amp}: gradients stay scaled during accumulation, and \code{unscale\_}, clipping at norm 0.5, \code{step}, \code{update} and \code{zero\_grad} run once at the end of each group of $A$ passes, or at the end of the epoch. The number of optimiser steps per epoch (about 875) and the learning-rate schedule, which advances once per epoch, are the same as in the baseline.
+
+\subsection{Where accumulation differs from a batch of four}\label{sec:accumdiff}
+
+The equivalence above holds for the Dice terms, which are computed per image and class and then averaged. It does not hold for every part of the model and loss.
+
+\begin{enumerate}
+\item BatchNorm in ASPP and in the decoder normalises with the statistics of the $b$ images of each forward pass and updates its running averages after each pass, that is $A$ times per optimiser step~\cite{ioffe2015batchnorm}. BatchNorm is known to degrade with small batches~\cite{wu2018groupnorm}. Here the statistics are also taken over all spatial positions. The layer with the fewest values per channel is the ASPP output: 96 at 768\by1024 with $p=4$ (two $6\by8$ maps) and 108 at 1152\by1536 with $p=4$ (one $9\by12$ map), against 64 in the baseline (four $4\by4$ maps). The decoder layers see far more. The global-pooling branch of ASPP has no BatchNorm, so a $1\by1$ map with $b=1$ does not trigger PyTorch's error for a single value per channel. The backbone and the Transformer use LayerNorm and are not affected.
+\item The Lovász-Softmax term sorts the errors of all pixels in the forward pass for each class~\cite{berman2018lovasz}. It is not a sum over images, so the mean of $A$ Lovász values is not the Lovász value of the four images together.
+\item The class-weighted cross-entropy of the auxiliary terms uses PyTorch's \code{mean} reduction, which divides by the sum of the weights of the target pixels in the forward pass. The average of $A$ such terms is not the weighted mean over four images. The effect is small because the auxiliary terms carry weights of 0.1 and 0.05.
+\item When the number of batches in an epoch is not a multiple of $A$, the last step accumulates fewer passes. Since each loss is still divided by $A$, that gradient is scaled down proportionally.
+\end{enumerate}
+
+Other ways to fit the memory budget were considered and rejected. Gradient checkpointing~\cite{chen2016checkpoint} would trade 20 to 30\,\% more training time for memory without guaranteeing that four 1152\by1536 images fit; it remains a fallback. Replacing BatchNorm with GroupNorm~\cite{wu2018groupnorm} would remove the batch dependence but change the architecture. Training on crops and predicting on the full image would change the data seen in training and the use of the positional embedding.
+
+\section{What was left unchanged}\label{sec:unchanged}
+
+The backbone and its pretrained weights, the Transformer (depth 12, width 512, 8 heads), the ASPP module and its dilation rates, the channel widths of the decoder, the attention gates, the three heads, the loss and its weights, the class weights, the optimiser and its hyperparameters, the learning-rate schedule, the 30 epochs, mixed precision, clipping, early stopping, the oversampling rule (\code{target\_ratio = 0.5}), the data split, the photometric and affine augmentations, the test-time augmentation and the metrics are the same as in the baseline. All experiments start from the timm weights, not from a checkpoint of the baseline.
+
+\section{Consequences for the comparison}\label{sec:confounds}
+
+The aim was to isolate the effect of training resolution. The changes above make the new runs possible but leave several differences that are confounded with resolution. They fall into two groups depending on which runs are compared.
+
+A new run and the 512\by512 baseline differ in more than resolution. The images are no longer squeezed by 25\,\%. The decoder is aligned, so the skips enter at their own resolution and the main head works at $H/2$ instead of $H/4$. The forward pass holds one or two images instead of four, which changes the BatchNorm statistics and the Lovász term (Section~\ref{sec:accumdiff}). The 90\textdegree{} rotations and diagonal reflections are gone, and the elastic deformation is isotropic instead of 33\,\% larger horizontally. The parameter count differs too, although the positional embedding difference does not change the function class. A difference in IoU between the baseline and a new run cannot be attributed to resolution alone. Two control runs would separate the main factors: a 512\by512 run with $p=4$ and \code{ALIGN\_SKIPS=True}, which isolates decoder alignment at the baseline resolution, and a 384\by512 run with the same $p$ and \code{ALIGN\_SKIPS} as a new run and a batch of four, which gives an undistorted 4:3 reference with the baseline batch at a resolution close to the baseline.
+
+Within the new runs, 768\by1024 and 1152\by1536 at the same $(p, \code{ALIGN\_SKIPS})$ are the cleanest comparison of resolution. Even there, the batch per step is 2 against 1, the token grid and the valid ASPP taps differ (Table~\ref{tab:aspp}), and the elastic parameters differ by design. At a fixed resolution, the $p=2$ and $p=4$ aligned variants differ in the number of tokens, the shape of \code{patch\_embed}, the ASPP grid and about 4.6 million parameters. Each configuration was trained once, with one seed, so the variability between runs is unknown.
+
+The evaluation adds one more difference. Every model is scored against masks downscaled to its own working size with nearest-neighbour interpolation. Downscaling removes small objects and moves boundaries, and it does so differently at each size, so a mIoU at 1152\by1536 and one at 512\by512 are measured against different references. A fair comparison would bring every prediction to one common resolution, ideally the original 4000\by3000, and score it against the same mask. The notebooks do not do this yet.
+
+\section{Verification}\label{sec:verification}
+
+The modified model was tested on CPU with PyTorch 2.15 and timm 1.0.31, with randomly initialised backbone weights and synthetic data (Table~\ref{tab:tests}). These tests check shapes and numerical equivalence; they say nothing about accuracy. The parameter counts printed by the three experiment notebooks that reached the model cell match the counts derived from the layer shapes (Table~\ref{tab:params}).
+
+\begin{table}[ht]
+\centering
+\caption{Checks of the modified implementation.}
+\label{tab:tests}
+\small
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{4.3cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+\toprule
+Check & Setting & Result \\
+\midrule
+Equivalence with the original model & Original weights loaded into the new model; 512\by512, batch 2 & Maximum absolute difference 0.0 on all three outputs \\
+Loading an old checkpoint at another size & Original checkpoint into a 384\by512 model & All keys match; embedding $1\by12\by512$, grid $3\by4$ \\
+Loading between new sizes & 384\by512 checkpoint into a 768\by1024 model & All keys match; embedding $1\by48\by512$ \\
+Output size & $p=4$, both modes; 512\by512, 384\by512, 768\by1024, 500\by700, 2304\by3072 & Outputs have the input size; the original code failed at 2304\by3072 \\
+$p=2$, \code{False} against \code{True} & Shared weights; 384\by512 and 500\by700 & Maximum difference 0.0 \\
+Backward pass & $p=2$, \code{True}, 384\by512, batch 2 & Gradients computed without error \\
+\code{RandomRotate90} failure & Albumentations 2.0.8, 384\by512 & Reproduced: batches mixing 384\by512 and 512\by384 \\
+Gradient accumulation & 2 epochs, 6 batches of 1, $A=4$ & 4 optimiser steps, as expected \\
+Full experiment notebooks & Synthetic 128\by128 data, batches of 2 and 1 & Training, evaluation and checkpoint reload run end to end \\
+Elastic scaling & Albumentations 2.0.8, 6 samples per setting & Table~\ref{tab:elastic} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The following were not verified before training: the download of the pretrained timm weights, which required network access, and the actual VRAM use with mixed precision on the training GPU.
+
+\appendix
+\section{Code excerpts}\label{app:code}
+
+The excerpts below are taken from the experiment notebooks and shortened. Comments are abbreviated.
+
+\paragraph{Padding and positional-embedding resampling.}
+\begin{lstlisting}
+def pad_to_multiple(x, divisor):
+    H, W = x.shape[-2:]
+    pad_h, pad_w = (-H) % divisor, (-W) % divisor
+    if pad_h or pad_w:
+        mode = "reflect" if pad_h < H and pad_w < W else "replicate"
+        x = F.pad(x, (0, pad_w, 0, pad_h), mode=mode)
+    return x, (H, W)
+
+def resample_pos_embed(pos, old_grid, new_grid):
+    if tuple(old_grid) == tuple(new_grid):
+        return pos
+    C = pos.shape[-1]
+    pos = pos.reshape(1, old_grid[0], old_grid[1], C).permute(0, 3, 1, 2)
+    pos = F.interpolate(pos.float(), size=new_grid, mode="bicubic",
+                        align_corners=False).to(pos.dtype)
+    return pos.permute(0, 2, 3, 1).reshape(1, new_grid[0] * new_grid[1], C)
+\end{lstlisting}
+
+\paragraph{Decoder block with optional alignment.}
+\begin{lstlisting}
+def forward(self, x, skip=None, align_to_skip=False):
+    if align_to_skip and skip is not None:
+        x = F.interpolate(x, size=skip.shape[2:], mode='bilinear', align_corners=False)
+        x = self.up[1:](x)          # same conv + BN + ReLU as the x2 path
+    else:
+        x = self.up(x)              # Upsample(x2) + conv + BN + ReLU
+    if skip is not None and self.att_gate is not None:
+        if skip.shape[2:] != x.shape[2:]:
+            skip = F.interpolate(skip, size=x.shape[2:], mode='bilinear', align_corners=False)
+        skip = self.att_gate(x, skip)
+    if skip is not None:
+        x = torch.cat([x, skip], dim=1)
+    return self.conv(x)
+\end{lstlisting}
+
+\paragraph{Model forward pass.}
+\begin{lstlisting}
+def forward(self, x):
+    x, (H, W) = pad_to_multiple(x, self.size_divisor)
+    size = x.shape[-2:]
+    tokens, x1, x2, x3, x4, h, w = self.encoder(x)
+    B, N, C = tokens.shape
+    feat = self.aspp(tokens.transpose(1, 2).reshape(B, C, h, w))
+    a = self.align_skips
+    feat1 = self.dec1(feat,  x4, a)
+    feat2 = self.dec2(feat1, x3, a)
+    feat3 = self.dec3(feat2, x2, a)
+    feat4 = self.dec4(feat3, x1, a)
+    feat5 = self.dec5(feat4, None)
+    main_out = F.interpolate(self.head(feat5),      size=size, mode='bilinear', align_corners=False)
+    aux2     = F.interpolate(self.aux_head2(feat2), size=size, mode='bilinear', align_corners=False)
+    aux3     = F.interpolate(self.aux_head3(feat3), size=size, mode='bilinear', align_corners=False)
+    if size != (H, W):
+        main_out, aux2, aux3 = (t[..., :H, :W] for t in (main_out, aux2, aux3))
+    return main_out, aux2, aux3
+\end{lstlisting}
+
+\paragraph{Training step with gradient accumulation.}
+\begin{lstlisting}
+accum = max(1, EFFECTIVE_BATCH // loader.batch_size)   # 1, 2 or 4
+optimizer.zero_grad()
+for i, (images, masks) in enumerate(loop):
+    with torch.amp.autocast(device_type='cuda'):
+        outputs, aux2, aux3 = model(images)
+        loss = criterion(outputs, aux2, aux3, masks)
+    scaler.scale(loss / accum).backward()
+    if (i + 1) % accum == 0 or (i + 1) == len(loader):
+        scaler.unscale_(optimizer)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=0.5)
+        scaler.step(optimizer)
+        scaler.update()
+        optimizer.zero_grad()
+\end{lstlisting}
+
+\paragraph{Augmentation settings that depend on the size.}
+\begin{lstlisting}
+ROT90 = [A.RandomRotate90(p=0.5)] if IMG_H == IMG_W else []
+ELASTIC_S = IMG_H / 512
+ELASTIC_ALPHA, ELASTIC_SIGMA = 120 * ELASTIC_S ** 2, 6 * ELASTIC_S
+\end{lstlisting}
+
+\bibliographystyle{unsrtnat}
+\bibliography{references}
+
+\end{document}
